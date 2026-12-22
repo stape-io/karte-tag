@@ -1,0 +1,466 @@
+scenarios:
+- name: '[Consent] Skips sending when a required consent type is denied'
+  code: |-
+    [
+      { types: ['analytics_storage'], eventData: { 'x-ga-gcs': 'G110' } },
+      { types: ['analytics_storage'], eventData: { consent_state: { analytics_storage: false } } },
+      { types: ['ad_storage'], eventData: { 'x-ga-gcs': 'G101' } },
+      { types: ['ad_storage'], eventData: { consent_state: { ad_storage: false, analytics_storage: true } } },
+      { types: ['ad_storage', 'analytics_storage'], eventData: { 'x-ga-gcs': 'G110' } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createConsentMockData('required', scenario.types));
+    });
+
+    assertApi('sendHttpRequest').wasNotCalled();
+    assertApi('setCookie').wasNotCalled();
+    assertApi('gtmOnSuccess').wasCalled();
+    assertApi('gtmOnFailure').wasNotCalled();
+- name: '[Consent] Sends when the required consent types are granted or consent is optional'
+  code: |-
+    let requestCount = 0;
+    mockSuccess(() => requestCount++);
+
+    [
+      { requirement: 'required', types: ['analytics_storage'], eventData: { 'x-ga-gcs': 'G101' } },
+      { requirement: 'required', types: ['ad_storage'], eventData: { consent_state: { ad_storage: true } } },
+      { requirement: 'required', types: ['ad_storage', 'analytics_storage'], eventData: { 'x-ga-gcs': 'G111' } },
+      { requirement: 'required', types: [], eventData: { 'x-ga-gcs': 'G100' } },
+      { requirement: 'optional', types: ['ad_storage', 'analytics_storage'], eventData: { 'x-ga-gcs': 'G100' } },
+      { requirement: undefined, types: undefined, eventData: { 'x-ga-gcs': 'G100' } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createConsentMockData(scenario.requirement, scenario.types));
+    });
+
+    callLater(() => {
+      assertThat(requestCount).isEqualTo(6);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Early Exit] Skips events coming from the GTM preview endpoint'
+  code: |-
+    setGetAllEventData({ page_location: 'https://gtm-msr.appspot.com/render?id=GTM-ABC123' });
+
+    runCode(createMockData());
+
+    assertApi('sendHttpRequest').wasNotCalled();
+    assertApi('gtmOnSuccess').wasCalled();
+    assertApi('gtmOnFailure').wasNotCalled();
+- name: '[Validation] Fails without sending request when required data is missing or invalid'
+  code: |-
+    [
+      { mockData: { accessToken: '' } },
+      { mockData: { keysType: 'user_id' } },
+      { mockData: { keysType: 'visitor_id', autoMapUserIdentifiers: false } },
+      { mockData: { autoMapUserIdentifiers: false } },
+      { mockData: { setVisitorIdCookie: false }, eventData: { client_id: undefined } },
+      { mockData: { eventNameSetup: 'custom', eventNameCustom: 'Add To Cart' } },
+      { mockData: { eventNameSetup: 'custom', eventNameCustom: '_reserved' } },
+      { mockData: { eventNameSetup: 'standard', eventNameStandard: 'view' } },
+      { mockData: { eventNameSetup: 'standard', eventNameStandard: 'identify' } },
+      { mockData: {}, eventData: { event_name: undefined } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createMockData(scenario.mockData));
+    });
+
+    assertApi('sendHttpRequest').wasNotCalled();
+    assertApi('gtmOnSuccess').wasNotCalled();
+    assertApi('gtmOnFailure').wasCalled();
+- name: '[Request] Sends GA4 purchase as buy event with URL, headers and mapped values'
+  code: |-
+    setGetAllEventData({
+      user_id: 'user-123',
+      transaction_id: 'T-001',
+      value: '10000.004',
+      tax: 1000,
+      shipping: '500',
+      items: [
+        {
+          item_id: 'SKU-1',
+          item_name: 'KARTE Tシャツ',
+          price: '5000',
+          quantity: 2,
+          item_category: 'Apparel',
+          item_category2: 'T-Shirts',
+          item_brand: 'KARTE'
+        },
+        { item_id: 123, price: null }
+      ]
+    });
+
+    mockSuccess((url, options, body) => {
+      assertThat(url).isEqualTo('https://api.karte.io/v2/track/event/write');
+      assertThat(options).isEqualTo({
+        method: 'POST',
+        headers: { Authorization: 'Bearer karte-token', 'Content-Type': 'application/json' }
+      });
+      assertThat(body).isEqualTo({
+        keys: { user_id: 'user-123' },
+        event: {
+          event_name: 'buy',
+          values: {
+            items: [
+              {
+                item_id: 'SKU-1',
+                name: 'KARTE Tシャツ',
+                price: 5000,
+                quantity: 2,
+                l_category_name: 'Apparel',
+                s_category_name: 'T-Shirts',
+                brand_name: 'KARTE'
+              },
+              { item_id: '123' }
+            ],
+            transaction_id: 'T-001',
+            revenue: 10000,
+            tax: 1000,
+            shipping: 500
+          }
+        }
+      });
+    });
+
+    runCode(createMockData());
+
+    callLater(() => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Request] Uses the api-jp endpoint for the region-fixed plan'
+  code: |-
+    mockSuccess((url) => {
+      assertThat(url).isEqualTo('https://api-jp.karte.io/v2/track/event/write');
+    });
+
+    runCode(createMockData({ apiRegion: 'jp' }));
+
+    callLater(() => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Event Values] Auto-maps buy and cart values from items and skips them when disabled'
+  code: |-
+    const items = [
+      { item_id: 'A', price: 1000, quantity: 2 },
+      { item_id: 'B', price: '500.5' },
+      { item_id: 'C', quantity: 3 }
+    ];
+    const expectedItems = [
+      { item_id: 'A', price: 1000, quantity: 2 },
+      { item_id: 'B', price: 500.5 },
+      { item_id: 'C', quantity: 3 }
+    ];
+    const expectedValuesList = [];
+    mockSuccess((url, options, body) => expectedValuesList.push(body.event.values));
+
+    [
+      { mockData: {}, eventData: { ecommerce: { items: items } } },
+      { mockData: { eventNameSetup: 'standard', eventNameStandard: 'cart' }, eventData: { items: items } },
+      { mockData: { eventNameSetup: 'standard', eventNameStandard: 'cart' }, eventData: { items: [] } },
+      { mockData: { autoMapEventValues: false }, eventData: { items: items, value: 1 } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createMockData(scenario.mockData));
+    });
+
+    callLater(() => {
+      assertThat(expectedValuesList).isEqualTo([
+        { items: expectedItems, revenue: 2500.5 },
+        { items: expectedItems, price: 2500.5, quantity: 6, status: true },
+        { items: [], quantity: 0, status: false },
+        {}
+      ]);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Event Name] Maps GA4 names in inherit mode and uses standard and custom names'
+  code: |-
+    const eventNames = [];
+    mockSuccess((url, options, body) => eventNames.push(body.event.event_name));
+
+    [
+      { eventData: { event_name: 'purchase' } },
+      { eventData: { event_name: 'sign_up' } },
+      { eventData: { event_name: 'generate_lead' } },
+      { eventData: { event_name: 'login' } },
+      { eventData: { event_name: 'view_item' } },
+      { eventData: { event_name: 'page_view' } },
+      { eventData: { event_name: '__Add To-Cart' } },
+      { mockData: { eventNameSetup: 'standard', eventNameStandard: 'attribute' } },
+      { mockData: { eventNameSetup: 'custom', eventNameCustom: 'my_event_1' } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createMockData(scenario.mockData));
+    });
+
+    callLater(() => {
+      assertThat(eventNames).isEqualTo([
+        'buy',
+        'signup',
+        'contact',
+        'login',
+        'view_item',
+        'page_view',
+        'add_to_cart',
+        'attribute',
+        'my_event_1'
+      ]);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Keys] Resolves user_id or visitor_id according to the keys type and overrides'
+  code: |-
+    const keysList = [];
+    mockSuccess((url, options, body) => keysList.push(body.keys));
+
+    [
+      { eventData: { user_id: 'user-123' } },
+      { eventData: {} },
+      { mockData: { keysType: 'visitor_id' }, eventData: { user_id: 'user-123' } },
+      { mockData: { keysType: 'user_id', userId: 'manual-user' }, eventData: { user_id: 'user-123' } },
+      { mockData: { visitorId: 'manual-visitor' }, eventData: {} },
+      { mockData: { autoMapUserIdentifiers: false, userId: 987 }, eventData: { user_id: 'user-123' } }
+    ].forEach((scenario) => {
+      setGetAllEventData(scenario.eventData);
+      runCode(createMockData(scenario.mockData));
+    });
+
+    callLater(() => {
+      assertThat(keysList).isEqualTo([
+        { user_id: 'user-123' },
+        { visitor_id: 'client123' },
+        { visitor_id: 'client123' },
+        { user_id: 'manual-user' },
+        { visitor_id: 'manual-visitor' },
+        { user_id: '987' }
+      ]);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Visitor ID] Reads the KARTE or Stape cookie, falls back to client_id or a new ID and stores it'
+  code: |-
+    const visitorIds = [];
+    mockSuccess((url, options, body) => visitorIds.push(body.keys.visitor_id));
+    const cookieValues = [];
+    mock('setCookie', (name, value, options, encode) => {
+      assertThat(name).isEqualTo('stape_karte_vid');
+      assertThat(options).isEqualTo({
+        domain: 'example.com',
+        samesite: 'strict',
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        'max-age': 2592000
+      });
+      assertThat(encode).isFalse();
+      cookieValues.push(value);
+    });
+    const cookieMockData = { cookieSameSite: 'strict', cookieHttpOnly: true, cookieExpiration: '30' };
+
+    const cookies = { 'krt.vis': ['NJi_c5PbtPjlEVV'], stape_karte_vid: ['cookie-vid'] };
+    mock('getCookieValues', (name) => cookies[name] || []);
+    runCode(createMockData(cookieMockData));
+
+    mock('getCookieValues', (name) => (name === 'stape_karte_vid' ? ['cookie-vid'] : []));
+    runCode(createMockData(cookieMockData));
+
+    mock('getCookieValues', () => []);
+    runCode(createMockData(cookieMockData));
+
+    setGetAllEventData({ client_id: undefined });
+    runCode(createMockData(cookieMockData));
+
+    setGetAllEventData();
+    runCode(createMockData({ setVisitorIdCookie: false }));
+
+    callLater(() => {
+      assertThat(visitorIds[0]).isEqualTo('NJi_c5PbtPjlEVV');
+      assertThat(visitorIds[1]).isEqualTo('cookie-vid');
+      assertThat(visitorIds[2]).isEqualTo('client123');
+      assertThat(visitorIds[3]).isString();
+      assertThat(visitorIds[3]).hasLength(36);
+      assertThat(visitorIds[4]).isEqualTo('client123');
+      assertThat(cookieValues).isEqualTo(['NJi_c5PbtPjlEVV', 'cookie-vid', 'client123', visitorIds[3]]);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Identify] Sends user_id and auto-mapped or manual user data in values'
+  code: |-
+    const requests = [];
+    mockSuccess((url, options, body) => requests.push(body));
+    const identifyMockData = { eventNameSetup: 'standard', eventNameStandard: 'identify' };
+
+    setGetAllEventData({
+      user_id: 'user-123',
+      user_data: {
+        email_address: ['taro@example.com'],
+        phone_number: '+81 90-1234-5678',
+        address: [{ first_name: '太郎', last_name: '山田' }]
+      }
+    });
+    runCode(
+      createMockData(
+        assign(
+          {
+            keysType: 'visitor_id',
+            userDataList: [
+              { name: 'subscription', value: 'true' },
+              { name: 'phone_subscribe', value: 'false' },
+              { name: 'email', value: 'override@example.com' }
+            ]
+          },
+          identifyMockData
+        )
+      )
+    );
+
+    setGetAllEventData({ user_id: 'user-456', email: 'hanako@example.com', first_name: '花子' });
+    runCode(createMockData(assign({ autoMapUserData: false }, identifyMockData)));
+
+    callLater(() => {
+      assertThat(requests).isEqualTo([
+        {
+          keys: { visitor_id: 'client123' },
+          event: {
+            event_name: 'identify',
+            values: {
+              user_id: 'user-123',
+              email: 'override@example.com',
+              phone: '+81 90-1234-5678',
+              first_name: '太郎',
+              last_name: '山田',
+              subscription: true,
+              phone_subscribe: false
+            }
+          }
+        },
+        {
+          keys: { user_id: 'user-456' },
+          event: { event_name: 'identify', values: { user_id: 'user-456' } }
+        }
+      ]);
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Event Values] Manual values override auto-mapped ones with type conversion'
+  code: |-
+    setGetAllEventData({ transaction_id: 'T-001', value: 100 });
+
+    mockSuccess((url, options, body) => {
+      assertThat(body.event.values).isEqualTo({
+        transaction_id: 'T-002',
+        revenue: 1500.5,
+        tax: 'n/a',
+        status: false,
+        coupon: 'SUMMER',
+        is_member: true
+      });
+    });
+
+    runCode(
+      createMockData({
+        eventValuesList: [
+          { name: 'transaction_id', value: 'T-002' },
+          { name: 'revenue', value: '1500.5' },
+          { name: 'tax', value: 'n/a' },
+          { name: 'status', value: 'false' },
+          { name: 'coupon', value: 'SUMMER' },
+          { name: 'is_member', value: true }
+        ]
+      })
+    );
+
+    callLater(() => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: '[Response] Calls gtmOnFailure on non-2xx responses and rejected requests'
+  code: |-
+    [
+      () => Promise.create((resolve) => resolve({ statusCode: 422, body: '{"error":"Limit Exceeded"}' })),
+      () => Promise.create((resolve, reject) => reject({ reason: 'timeout' }))
+    ].forEach((sendHttpRequestMock) => {
+      mock('sendHttpRequest', sendHttpRequestMock);
+      runCode(createMockData());
+    });
+
+    callLater(() => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertApi('gtmOnSuccess').wasNotCalled();
+      assertApi('gtmOnFailure').wasCalled();
+    });
+- name: '[Optimistic] Calls gtmOnSuccess without waiting for the API response'
+  code: |-
+    mock('sendHttpRequest', () => Promise.create((resolve) => resolve({ statusCode: 500 })));
+
+    runCode(createMockData({ useOptimisticScenario: true }));
+
+    callLater(() => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+setup: |-
+  const JSON = require('JSON');
+  const Promise = require('Promise');
+  const callLater = require('callLater');
+  const Object = require('Object');
+
+  const assign = (target, source) => {
+    if (source) Object.keys(source).forEach((key) => (target[key] = source[key]));
+    return target;
+  };
+
+  const createMockData = (overrides) =>
+    assign(
+      {
+        accessToken: 'karte-token',
+        apiRegion: 'default',
+        eventNameSetup: 'inherit',
+        keysType: 'auto',
+        autoMapUserIdentifiers: true,
+        setVisitorIdCookie: true,
+        cookieDomain: 'auto',
+        cookieSameSite: 'lax',
+        cookieHttpOnly: false,
+        cookieExpiration: 365,
+        autoMapUserData: true,
+        autoMapEventValues: true,
+        consentRequirement: 'optional'
+      },
+      overrides
+    );
+
+  const createConsentMockData = (requirement, types) =>
+    createMockData({
+      consentRequirement: requirement,
+      requiredConsentTypes: types
+        ? types.map((consentType) => ({ consentType: consentType }))
+        : undefined
+    });
+
+  const setGetAllEventData = (overrides) => {
+    const eventData = assign(
+      { event_name: 'purchase', client_id: 'client123', page_location: 'https://example.com/' },
+      overrides
+    );
+    mock('getAllEventData', () => eventData);
+  };
+
+  const mockSuccess = (onRequest) => {
+    mock('sendHttpRequest', (url, options, body) => {
+      if (onRequest) onRequest(url, options, JSON.parse(body));
+      return Promise.create((resolve) => resolve({ statusCode: 200, body: '{"id":"1"}' }));
+    });
+  };
+
+  setGetAllEventData();
+  mock('getCookieValues', () => []);
+  mock('getRequestHeader', () => undefined);
+  mock('computeEffectiveTldPlusOne', 'example.com');
+  mock('setCookie', () => {});
