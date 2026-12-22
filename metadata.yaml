@@ -1,0 +1,5 @@
+homepage: 'https://stape.io/'
+documentation: 'https://github.com/stape-io/karte-tag'
+versions:
+  - sha: 8a942b3075133956781121d041cc1c30aa546a65
+    changeNotes: Initial release.
